@@ -1,3 +1,4 @@
+import random
 import sys
 import os
 
@@ -157,6 +158,7 @@ class ARCroco3DStereoConfig(PretrainedConfig):
         dec_tbptl_grad_steps=None,
         prime_state=False,
         enc_rope=False,
+        num_steps_range=None,
         **croco_kwargs,
     ):
         super().__init__()
@@ -203,6 +205,9 @@ class ARCroco3DStereoConfig(PretrainedConfig):
         self.dec_tbptl_grad_steps = dec_tbptl_grad_steps
         self.prime_state = prime_state
         self.enc_rope = enc_rope
+        # (min, max): sample the number of encoder passes uniformly per forward
+        # during training; evaluation always uses num_steps.
+        self.num_steps_range = num_steps_range
         self.croco_kwargs = croco_kwargs
 
 
@@ -447,6 +452,7 @@ class ARCroco3DStereo(CroCoNet):
         self.set_freeze(config.freeze)
         self.tbptl_thinking = int(getattr(config, "tbptl_thinking", 0) or 0)
         self.tbptl_grad_steps = getattr(config, "tbptl_grad_steps", None)
+        self.num_steps_range = getattr(config, "num_steps_range", None)
         # CroCoNet.initialize_weights() xavier-inits every nn.Linear in the
         # tree, which clobbers the zero init of the per-step FiLM projections.
         # Restore it here, once everything has been built, so that turning
@@ -708,6 +714,9 @@ class ARCroco3DStereo(CroCoNet):
             return x_in
 
         total_steps = int(self.num_steps)
+        steps_range = getattr(self, "num_steps_range", None)
+        if steps_range is not None and self.training:
+            total_steps = random.randint(int(steps_range[0]), int(steps_range[1]))
         if not (self.use_tbptl and self.training):
             for _ in range(total_steps):
                 x = run_one_step(x)
