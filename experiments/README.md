@@ -306,3 +306,29 @@ the final recurrent encoder (160k steps in total):
 
 The narrow encoder has its own patch embedding and is compared at feature level
 only.
+
+### Joint fine-tuning (negative result)
+
+`experiments/configs/joint_ft_varpass.yaml`: the variable-pass encoder with
+CUT3R's full decoder, heads and pose memory (`varpass_p8.pth`), trained end to
+end with the attribution-arm recipe (10 % of the phase-3b mixture per epoch, 4
+views, 3 epochs, LR 1e-5 -> 1e-6), passes sampled in [4, 12] per forward
+(`num_steps_range`), gradient through every pass.  16 h on the RTX 5090.
+
+| Encoder | ScanNet ATE | RPE r | TUM ATE | Sintel ATE | Sintel AbsRel | Bonn AbsRel |
+|---|---:|---:|---:|---:|---:|---:|
+| CUT3R (this tree) | 0.164 | 2.90 | 0.142 | 0.163 | 0.467 | 0.053 |
+| distilled, no fine-tuning, 8 passes | 0.244 | 11.45 | 0.153 | 0.150 | 0.348 | 0.058 |
+| distilled, no fine-tuning, 4 passes | 0.254 | 15.14 | 0.147 | 0.132 | 0.315 | 0.058 |
+| epoch 1, 8 passes | 0.329 | 15.06 | 0.190 | 0.140 | | |
+| epoch 2, 8 passes | 0.296 | 7.29 | 0.190 | 0.142 | | |
+| final, 4 passes | 0.303 | 8.28 | 0.159 | 0.170 | 0.413 | 0.072 |
+| final, 6 passes | 0.279 | 6.85 | 0.156 | 0.161 | 0.425 | 0.070 |
+| final, 8 passes | 0.287 | 9.26 | 0.157 | 0.170 | 0.443 | 0.075 |
+| final, 12 passes | 0.273 | 9.48 | 0.154 | 0.158 | 0.434 | 0.070 |
+
+Fine-tuning lowers the per-step rotation error on ScanNet (11.5 -> 6.9-9.5 deg)
+but makes trajectories (ATE) and video depth worse on every dataset; the
+distilled encoder without fine-tuning remains the best model.  Whether the
+recipe itself (short 4-view clips, this data mixture) degrades a good model is
+untested: no arm has fine-tuned CUT3R with it.
