@@ -1,0 +1,18 @@
+[add_path_to_dust3r] Force-added local src to sys.path: /workspace/LoopCUT3R/src
+[load] missing=0 unexpected=0 different=0
+[passes] encoder num_steps = 6
+[rope] cuda (/workspace/LoopCUT3R/src/croco/models/pos_embed.py)
+[params] total 528.80 M
+[distinct blocks] {'enc_blocks': 3, 'enc_blocks_ray_map': 2, 'dec_blocks': 12, 'dec_blocks_state': 12}
+[block applications per frame, 4 frames streamed] {'enc_blocks': 18.0, 'enc_blocks_ray_map': 0.0, 'dec_blocks': 12.0, 'dec_blocks_state': 12.0}
+[resolution] HxW=(288, 512)
+[memory] weights only on GPU: 2.01 GB
+[batch ] frames=13    peak=  2.61 GB  (above weights + 0.59)  fps=   3.88  ms/frame= 257.5
+[batch ] frames=90    OOM
+[batch ] frames=300   OOM
+[stream] frames=13    peak=  2.58 GB  (above weights + 0.57)  fps=   3.94  ms/frame= 254.1
+[stream] frames=90    peak=  3.81 GB  (above weights + 1.80)  fps=   3.83  ms/frame= 261.4
+[stream] frames=300   OOM
+[online] frames=13    peak=  2.25 GB  (above weights + 0.24)  fps=   3.81  ms/frame= 262.2
+[online] frames=90    peak=  2.25 GB  (above weights + 0.24)  fps=   3.79  ms/frame= 263.7
+[online] frames=300   peak=  2.25 GB  (above weights + 0.24)  fps=   3.76  ms/frame= 266.0

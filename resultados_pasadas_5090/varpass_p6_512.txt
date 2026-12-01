@@ -1,0 +1,18 @@
+[add_path_to_dust3r] Force-added local src to sys.path: /app/recurrentTransformer/LoopCUT3R/src
+[load] missing=0 unexpected=0 different=0
+[passes] encoder num_steps = 6
+[rope] cuda (/app/recurrentTransformer/LoopCUT3R/src/croco/models/pos_embed.py)
+[params] total 528.80 M
+[distinct blocks] {'enc_blocks': 3, 'enc_blocks_ray_map': 2, 'dec_blocks': 12, 'dec_blocks_state': 12}
+[block applications per frame, 4 frames streamed] {'enc_blocks': 18.0, 'enc_blocks_ray_map': 0.0, 'dec_blocks': 12.0, 'dec_blocks_state': 12.0}
+[resolution] HxW=(288, 512)
+[memory] weights only on GPU: 2.01 GB
+[batch ] frames=13    peak=  2.55 GB  (above weights + 0.54)  fps=  38.95  ms/frame=  25.7
+[batch ] frames=90    peak=  5.82 GB  (above weights + 3.81)  fps=  40.15  ms/frame=  24.9
+[batch ] frames=300   peak= 14.71 GB  (above weights +12.69)  fps=  38.25  ms/frame=  26.1
+[stream] frames=13    peak=  2.51 GB  (above weights + 0.50)  fps=  32.15  ms/frame=  31.1
+[stream] frames=90    peak=  3.74 GB  (above weights + 1.73)  fps=  35.89  ms/frame=  27.9
+[stream] frames=300   peak=  7.05 GB  (above weights + 5.04)  fps=  36.87  ms/frame=  27.1
+[online] frames=13    peak=  2.32 GB  (above weights + 0.31)  fps=  37.39  ms/frame=  26.7
+[online] frames=90    peak=  2.32 GB  (above weights + 0.31)  fps=  37.99  ms/frame=  26.3
+[online] frames=300   peak=  2.32 GB  (above weights + 0.31)  fps=  37.76  ms/frame=  26.5

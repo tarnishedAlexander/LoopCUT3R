@@ -1,0 +1,16 @@
+[load] missing=0 unexpected=0 different=0
+[rope] cuda (/workspace/CUT3R_clean/src/croco/models/pos_embed.py)
+[params] total 793.31 M
+[distinct blocks] {'enc_blocks': 24, 'enc_blocks_ray_map': 2, 'dec_blocks': 12, 'dec_blocks_state': 12}
+[block applications per frame, 4 frames streamed] {'enc_blocks': 24.0, 'enc_blocks_ray_map': 0.0, 'dec_blocks': 12.0, 'dec_blocks_state': 12.0}
+[resolution] HxW=(288, 512)
+[memory] weights only on GPU: 3.00 GB
+[batch ] frames=13    peak=  3.59 GB  (above weights + 0.59)  fps=   3.86  ms/frame= 258.9
+[batch ] frames=90    OOM
+[batch ] frames=300   OOM
+[stream] frames=13    peak=  3.57 GB  (above weights + 0.57)  fps=   3.73  ms/frame= 268.2
+[stream] frames=90    OOM
+[stream] frames=300   OOM
+[online] frames=13    peak=  3.24 GB  (above weights + 0.24)  fps=   2.61  ms/frame= 383.4
+[online] frames=90    peak=  3.24 GB  (above weights + 0.24)  fps=   2.67  ms/frame= 374.2
+[online] frames=300   peak=  3.24 GB  (above weights + 0.24)  fps=   2.64  ms/frame= 379.2

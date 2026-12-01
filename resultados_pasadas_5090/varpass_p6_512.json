@@ -1,0 +1,103 @@
+{
+ "label": "varpass_p6",
+ "repo": "/app/recurrentTransformer/LoopCUT3R",
+ "model_path": "/app/recurrentTransformer/dataset/disk14tb/loopcut3r_runs/varpass_bench/varpass_p8.pth",
+ "hw": [
+  288,
+  512
+ ],
+ "params_total": 528798162,
+ "params": {
+  "mask_token": 768,
+  "pose_token": 768,
+  "masked_img_token": 1024,
+  "masked_ray_map_token": 1024,
+  "patch_embed": 787456,
+  "patch_embed_ray_map": 1573888,
+  "enc_blocks": 37794816,
+  "enc_norm": 2048,
+  "decoder_embed": 787200,
+  "dec_blocks": 113439744,
+  "dec_norm": 1536,
+  "enc_blocks_ray_map": 25196544,
+  "enc_norm_ray_map": 2048,
+  "pose_retriever": 152305152,
+  "register_tokens": 786432,
+  "decoder_embed_state": 787200,
+  "dec_blocks_state": 113439744,
+  "dec_norm_state": 1536,
+  "downstream_head": 81889234
+ },
+ "distinct_blocks": {
+  "enc_blocks": 3,
+  "enc_blocks_ray_map": 2,
+  "dec_blocks": 12,
+  "dec_blocks_state": 12
+ },
+ "block_applications_per_frame": {
+  "enc_blocks": 18.0,
+  "enc_blocks_ray_map": 0.0,
+  "dec_blocks": 12.0,
+  "dec_blocks_state": 12.0
+ },
+ "weights_gb": 2.012,
+ "rope": "cuda",
+ "num_steps": 6,
+ "gpu": "NVIDIA GeForce RTX 5090",
+ "runs": [
+  {
+   "mode": "batch",
+   "frames": 13,
+   "peak_gb": 2.55,
+   "fps": 38.95
+  },
+  {
+   "mode": "batch",
+   "frames": 90,
+   "peak_gb": 5.818,
+   "fps": 40.15
+  },
+  {
+   "mode": "batch",
+   "frames": 300,
+   "peak_gb": 14.707,
+   "fps": 38.25
+  },
+  {
+   "mode": "stream",
+   "frames": 13,
+   "peak_gb": 2.513,
+   "fps": 32.15
+  },
+  {
+   "mode": "stream",
+   "frames": 90,
+   "peak_gb": 3.738,
+   "fps": 35.89
+  },
+  {
+   "mode": "stream",
+   "frames": 300,
+   "peak_gb": 7.054,
+   "fps": 36.87
+  },
+  {
+   "mode": "online",
+   "frames": 13,
+   "peak_gb": 2.323,
+   "fps": 37.39
+  },
+  {
+   "mode": "online",
+   "frames": 90,
+   "peak_gb": 2.323,
+   "fps": 37.99
+  },
+  {
+   "mode": "online",
+   "frames": 300,
+   "peak_gb": 2.323,
+   "fps": 37.76
+  }
+ ]
+}
