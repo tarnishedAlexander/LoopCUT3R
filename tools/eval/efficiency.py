@@ -33,6 +33,8 @@ ap.add_argument("--frames", type=int, nargs="+", default=[13])
 ap.add_argument("--warmup", type=int, default=2)
 ap.add_argument("--timed", type=int, default=5)
 ap.add_argument("--out", default=None)
+ap.add_argument("--num_steps", type=int, default=None,
+                help="recurrent encoder only: override the number of passes stored in the checkpoint")
 args = ap.parse_args()
 
 sys.path.insert(0, args.repo)
@@ -60,6 +62,10 @@ print(f"[load] missing={len(missing)} unexpected={len(unexpected)} different={le
 if missing or unexpected or different:
     sys.exit(f"ABORT: {args.model_path} does not match the model built from {args.repo}")
 del ck, sd, msd
+if args.num_steps is not None:
+    assert hasattr(model, "num_steps") and model.num_steps, "--num_steps needs a recurrent encoder"
+    model.num_steps = args.num_steps
+    print(f"[passes] encoder num_steps = {model.num_steps}", flush=True)
 
 # RoPE runs as a compiled CUDA kernel (src/croco/models/curope) or, if that is
 # missing or fails to build, as a much slower PyTorch fallback.  CUT3R uses RoPE
@@ -164,5 +170,5 @@ for mode, fn in (("batch", inference), ("stream", inference_recurrent), ("online
 if args.out:
     json.dump(dict(label=args.label, repo=args.repo, model_path=args.model_path, hw=hw,
                    params_total=total, params=groups, distinct_blocks=nblk, block_applications_per_frame=applications,
-                   weights_gb=round(weights_gb, 3), rope=rope,
+                   weights_gb=round(weights_gb, 3), rope=rope, num_steps=getattr(model, "num_steps", None),
                    gpu=torch.cuda.get_device_name(), runs=res), open(args.out, "w"), indent=1)
