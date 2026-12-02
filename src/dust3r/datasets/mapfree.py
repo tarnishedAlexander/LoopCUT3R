@@ -331,19 +331,20 @@ class MapFree_Multi(BaseMultiViewDataset):
             sky_mask_path = img_path.replace("rgb", "sky_mask")
             image = imread_cv2(img_path)
             
-            if os.path.exists(depth_path):
-                depthmap = np.load(depth_path)
-            else:
-                depthmap = np.zeros(image.shape[:2], dtype=np.float32)
-                
+            # Depth and sky masks come from CUT3R's MVS release
+            # (processed_mapfree_ours.tar.gz, extracted next to the h5).  A
+            # missing file is an error, as upstream: a zero-depth fallback here
+            # once trained every run on 11.8% of samples without geometry.
+            depthmap = np.load(depth_path)
+
             camera_params = np.load(cam_path)
             intrinsics = camera_params["intrinsic"].astype(np.float32)
             camera_pose = camera_params["pose"].astype(np.float32)
-            
-            if os.path.exists(sky_mask_path):
-                sky_mask = cv2.imread(sky_mask_path, cv2.IMREAD_UNCHANGED) >= 127
-            else:
-                sky_mask = np.zeros(image.shape[:2], dtype=bool)
+
+            sky_mask = cv2.imread(sky_mask_path, cv2.IMREAD_UNCHANGED)
+            if sky_mask is None:
+                raise FileNotFoundError(sky_mask_path)
+            sky_mask = sky_mask >= 127
 
             depthmap[sky_mask] = -1.0
             depthmap[depthmap > 400.0] = 0.0
