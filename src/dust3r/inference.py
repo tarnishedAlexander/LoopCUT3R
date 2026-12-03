@@ -338,6 +338,8 @@ def loss_of_one_batch_tbptt(
                     # accumulated gradient is the mean over chunks and matches
                     # the averaged loss reported below.
                     is_last_chunk = chunk_id == n_chunks - 1
+                    skipped_before = getattr(loss_scaler, "skipped_steps", 0)
+                    chunk_loss = float(loss)
                     loss_scaler(
                         loss if step_per_chunk else loss / n_grad_chunks,
                         optimizer,
@@ -345,6 +347,20 @@ def loss_of_one_batch_tbptt(
                         update_grad=step_per_chunk or is_last_chunk,
                         clip_grad=clip_grad,
                     )
+                    if getattr(loss_scaler, "skipped_steps", 0) > skipped_before:
+                        # Name the samples behind a rejected (non-finite) gradient.
+                        # With accum_iter > 1 the gradient buffer is shared, so
+                        # only the first report of a window is attributable.
+                        v0 = chunk[0]
+                        print(
+                            f"[NONFINITE-GRAD] views {chunk_id * chunk_size}-"
+                            f"{chunk_id * chunk_size + len(chunk) - 1} of {len(batch)} "
+                            f"loss {chunk_loss:.4g} "
+                            + " | ".join(
+                                f"{d} {l}" for d, l in zip(v0.get("dataset", []), v0.get("label", []))
+                            ),
+                            flush=True,
+                        )
                     if step_per_chunk or is_last_chunk:
                         optimizer.zero_grad()
                     del loss

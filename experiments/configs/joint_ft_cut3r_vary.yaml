@@ -2,7 +2,8 @@
 # 4-64 views (long context, TBPTT), lr 1e-6 -> 1e-7. Data = the full control mixture, MapFree now with
 # its real MVS depth. Every 4-view / lr 1e-5 fine-tune (joint_ft_cut3r_{control,nomapfree,clean})
 # degraded long-sequence pose; if this one keeps CUT3R intact, the recipe was the cause.
-# Encoder stays trainable (freeze='none'), as in the controls and the recurrent fine-tune.
+# freeze='none', but long-context (TBPTT) training runs the encoder under no_grad
+# (inference.py, loss_of_one_batch_tbptt): the encoder does NOT train here, as in CUT3R's own stage.
 # Control for joint_ft_varpass.yaml: CUT3R itself (checkpoints/cut3r_looptree.pth,
 # CUT3R's weights in this tree) fine-tuned with exactly the same recipe and
 # schedule.  If CUT3R's pose/depth benchmarks also degrade, the recipe (4-view

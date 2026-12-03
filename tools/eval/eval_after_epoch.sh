@@ -30,6 +30,8 @@ echo "[$(date +%F' '%T)] waiting for $CKPT"
 
 until [ -f "$CKPT" ] && [ $(( $(date +%s) - $(stat -c %Y "$CKPT") )) -gt 120 ]; do
   if ! docker ps -q --filter "name=^${CONTAINER}$" | grep -q .; then
+    # A run whose last epoch is EPOCH exits on its own right after saving it.
+    if [ -f "$CKPT" ]; then echo "[$(date +%T)] $CONTAINER exited after writing $CKPT"; break; fi
     echo "[$(date +%T)] $CONTAINER is not running and $CKPT does not exist: nothing to evaluate"
     tail -5 "$RUNS_HOST/$RUN/train.out"
     exit 1

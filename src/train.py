@@ -885,6 +885,7 @@ def train_one_epoch(
                     f"[WARNING] Loss is {loss_value} at step {data_iter_step}, "
                     f"skipping batch to prevent weight corruption "
                     f"({consecutive_skips} in a row, {total_skips} total). "
+                    f"Samples: {[f'{d} {l}' for d, l in zip(batch[0].get('dataset', []), batch[0].get('label', []))]}. "
                     f"Loss details: {loss_details}"
                 )
                 optimizer.zero_grad()
