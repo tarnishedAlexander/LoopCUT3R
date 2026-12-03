@@ -13,7 +13,12 @@ def _autocast(enabled: bool):
     if not enabled:
         return nullcontext()
     if torch.cuda.is_available():
-        return torch.amp.autocast("cuda", enabled=True)
+        # bf16, not torch's CUDA default (fp16): training runs with
+        # mixed_precision='bf16', so there is no GradScaler, and fp16 without one
+        # overflowed in the backward of long-context chunks -- nan gradients on
+        # ~10% of MapFree sequences (experiments/scripts/debug_nonfinite_grad.py).
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.amp.autocast("cuda", dtype=dtype)
     return nullcontext()
 
 
