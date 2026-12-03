@@ -14,6 +14,8 @@ sys.path.append(osp.join(osp.dirname(__file__), "..", ".."))
 from dust3r.datasets.base.base_multiview_dataset import BaseMultiViewDataset
 from dust3r.utils.image import imread_cv2
 
+_ZERO_DEPTH = os.environ.get("LOOPCUT3R_MAPFREE_ZERO_DEPTH", "0") == "1"
+
 
 class MapFree_Multi(BaseMultiViewDataset):
     # 'groups' is stored as a numpy.memmap on disk instead of in the scan cache pickle.
@@ -335,16 +337,25 @@ class MapFree_Multi(BaseMultiViewDataset):
             # (processed_mapfree_ours.tar.gz, extracted next to the h5).  A
             # missing file is an error, as upstream: a zero-depth fallback here
             # once trained every run on 11.8% of samples without geometry.
-            depthmap = np.load(depth_path)
+            # LOOPCUT3R_MAPFREE_ZERO_DEPTH=1 reproduces that pre-104a0b3 data
+            # (no depth, no sky mask) ONLY to resume a run started before the
+            # fix with the same data as its matched counterpart.
+            if _ZERO_DEPTH:
+                depthmap = np.zeros(image.shape[:2], dtype=np.float32)
+            else:
+                depthmap = np.load(depth_path)
 
             camera_params = np.load(cam_path)
             intrinsics = camera_params["intrinsic"].astype(np.float32)
             camera_pose = camera_params["pose"].astype(np.float32)
 
-            sky_mask = cv2.imread(sky_mask_path, cv2.IMREAD_UNCHANGED)
-            if sky_mask is None:
-                raise FileNotFoundError(sky_mask_path)
-            sky_mask = sky_mask >= 127
+            if _ZERO_DEPTH:
+                sky_mask = np.zeros(image.shape[:2], dtype=bool)
+            else:
+                sky_mask = cv2.imread(sky_mask_path, cv2.IMREAD_UNCHANGED)
+                if sky_mask is None:
+                    raise FileNotFoundError(sky_mask_path)
+                sky_mask = sky_mask >= 127
 
             depthmap[sky_mask] = -1.0
             depthmap[depthmap > 400.0] = 0.0
