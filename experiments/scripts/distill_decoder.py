@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Distil CUT3R's decoder into a depth-recurrent one: K shared blocks x 12 steps.
+
+Second half of the fully recurrent model.  The encoder is already recurrent
+(varpass_p8: 3 shared blocks x 8 passes, distilled onto CUT3R's encoder output by
+distill_encoder.py).  This replaces CUT3R's 12 independent decoder blocks per
+branch (image tokens and state tokens) with K shared blocks per branch, cycled
+over the same 12 steps (step s uses block s % K), with per-step FiLM
+conditioning (dec_t_scale, identity at init).
+
+  * teacher: full CUT3R (its own 24-block encoder and 12-block decoder);
+  * student: the recurrent encoder (frozen) + the shared decoder.  The student
+    decoder reads the RECURRENT encoder's features but is trained to reproduce
+    what CUT3R produces from its own, so it can absorb the encoder's residual
+    (token cosine ~0.925 to CUT3R), which is what makes ScanNet fail on wide
+    baselines (see hybrid_encoder_relpose.py);
+  * both run the same clip frame by frame; each keeps its own recurrent state
+    (the student is trained on the state it produces itself, as at test time);
+  * loss per frame: image tokens at the head taps (steps 6, 9, 12) and the new
+    state (1 - cosine + relative MSE), other steps with --inter_w, plus the
+    heads' outputs: camera pose (quaternion geodesic + relative translation)
+    and both point maps (relative L1);
+  * trained: shared blocks of both branches, decoder_embed, dec_norm(_state).
+    Encoder, pose memory, state init and heads stay as in varpass_p8 (= CUT3R's
+    for everything but the encoder);
+  * data: a training config's train_dataset, clips of --views frames, every
+    view an image (no ray-map-only views).  No 3D labels are read;
+  * validation: fixed clips; rotation disagreement with the teacher in degrees
+    (median / p90 / share > 5 deg), point-map relative error, token cosine.
+
+Initialisation of shared block j (--init):
+  avg    mean of the CUT3R blocks it replaces in the cycle: j, j+K, j+2K, ...
+  first  CUT3R block j
+--init_only evaluates the initialisation and exits (no training).
+
+    python experiments/scripts/distill_decoder.py --blocks 3 \\
+        --config experiments/configs/joint_ft_cut3r_vary_bf16.yaml \\
+        --student ../dataset/disk14tb/loopcut3r_runs/varpass_bench/varpass_p8.pth \\
+        --cut3r checkpoints/cut3r_looptree.pth --out_dir OUT/K3
+
+The output (decoder.pth, best by validation; last.pth for --resume) is a full
+model checkpoint that the eval scripts load directly (--weights).
+"""
+import argparse, argparse as _ap, faulthandler, math, os, re, signal, sys, time
+
+faulthandler.register(signal.SIGUSR1)  # kill -USR1 <pid>: dump the Python stacks
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path[:0] = [os.path.join(ROOT, "src"), ROOT]
+import torch
+import torch.nn.functional as F
+from omegaconf import OmegaConf
+
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.multiprocessing.set_sharing_strategy("file_system")
+from dust3r.model import ARCroco3DStereo, ARCroco3DStereoConfig, inf  # noqa: F401
+from dust3r.datasets import get_data_loader
+
+TRAIN_PREFIXES = ("dec_blocks.", "dec_blocks_state.", "decoder_embed.", "dec_norm.", "dec_norm_state.")
+VAL_SETS = ("dataset6", "dataset5", "dataset10", "dataset14", "dataset15")  # ScanNet, ScanNet++, MapFree, TartanAir, DL3DV
+
+
+def set_field(cfg, key, value):
+    pat = re.compile(rf"\b{key}=([^,()]+|\([^()]*\))")
+    return pat.sub(f"{key}={value}", cfg, count=1) if pat.search(cfg) else cfg[:-2] + f", {key}={value}))"
+
+
+def load_sd(path):
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    return ck, {k.removeprefix("module."): v for k, v in ck.get("model", ck).items()}
+
+
+def prep(views, dev):
+    """To GPU; every view an image (CUT3R's training also has ray-map-only views)."""
+    out = []
+    for v in views:
+        v = {k: (x.to(dev, non_blocking=True) if torch.is_tensor(x) else x) for k, x in v.items()}
+        B = v["img"].shape[0]
+        v["img_mask"] = torch.ones(B, dtype=torch.bool, device=dev)
+        v["ray_mask"] = torch.zeros(B, dtype=torch.bool, device=dev)
+        v["reset"] = torch.zeros(B, dtype=torch.bool, device=dev)
+        v["update"] = torch.ones(B, dtype=torch.bool, device=dev)
+        if "ray_map" not in v:
+            v["ray_map"] = torch.zeros(B, 6, *v["img"].shape[-2:], device=dev)
+        out.append(v)
+    return out
+
+
+def rollout(model, views, grad):
+    """Run a clip; per frame: head outputs, image-token layers, new state."""
+    with torch.no_grad():
+        (feat, pos, shape), (init_state, init_mem, state, state_pos, mem) = model._forward_encoder(views)
+    frames = []
+    with torch.set_grad_enabled(grad):
+        for i in range(len(views)):
+            res, (state, mem), layers = model._forward_decoder_step(
+                views, i, feat[i], pos[i], shape[i], init_state, init_mem, state, state_pos, mem,
+                return_decoder_layers=True)
+            frames.append((res, layers["image_layers"], state))
+    return frames
+
+
+def cos_loss(s, t):
+    s, t = s.float(), t.float()
+    return (1 - F.cosine_similarity(s, t, dim=-1)).mean() + ((s - t) ** 2).mean() / (t ** 2).mean().clamp_min(1e-8)
+
+
+def quat_angle_deg(qs, qt):
+    qs, qt = F.normalize(qs.float(), dim=-1), F.normalize(qt.float(), dim=-1)
+    return torch.rad2deg(2 * torch.acos((qs * qt).sum(-1).abs().clamp(max=1.0)))
+
+
+def rel_l1(s, t):
+    s, t = s.float(), t.float()
+    return (s - t).norm(dim=-1).mean() / t.norm(dim=-1).mean().clamp_min(1e-6)
+
+
+def frame_loss(sf, tf, a, taps):
+    (sr, sl, ss), (tr, tl, ts) = sf, tf
+    n = len(tl) - 1
+    tok = sum(cos_loss(sl[k], tl[k]) for k in taps) / len(taps)
+    if a.inter_w:
+        others = [k for k in range(1, n) if k not in taps]
+        tok = tok + a.inter_w * sum(cos_loss(sl[k], tl[k]) for k in others) / max(1, len(others))
+    st = cos_loss(ss, ts)
+    qs, qt = sr["camera_pose"][:, 3:7].float(), tr["camera_pose"][:, 3:7].float()
+    rot = (1 - (F.normalize(qs, dim=-1) * F.normalize(qt, dim=-1)).sum(-1).abs()).mean()
+    tt = tr["camera_pose"][:, :3].float()
+    trans = (sr["camera_pose"][:, :3].float() - tt).norm(dim=-1).mean() / (tt.norm(dim=-1).mean() + 1e-2)
+    pts = rel_l1(sr["pts3d_in_self_view"], tr["pts3d_in_self_view"]) + rel_l1(sr["pts3d_in_other_view"], tr["pts3d_in_other_view"])
+    parts = dict(tok=tok, state=st, rot=rot, trans=trans, pts=pts)
+    loss = tok + a.state_w * st + a.rot_w * rot + a.trans_w * trans + a.pts_w * pts
+    return loss, parts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True, help="training YAML: dataset roots and train_dataset")
+    ap.add_argument("--student", required=True, help="recurrent-encoder checkpoint (varpass_p8)")
+    ap.add_argument("--cut3r", required=True)
+    ap.add_argument("--blocks", type=int, required=True, help="shared blocks per decoder branch (K)")
+    ap.add_argument("--dec_steps", type=int, default=12)
+    ap.add_argument("--no_t_scale", action="store_true", help="no per-step FiLM conditioning")
+    ap.add_argument("--init", choices=["avg", "first"], default="avg")
+    ap.add_argument("--init_only", action="store_true")
+    ap.add_argument("--out_dir", required=True)
+    ap.add_argument("--views", type=int, default=6, help="frames per training clip")
+    ap.add_argument("--steps", type=int, default=8000)
+    ap.add_argument("--batch", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--min_lr", type=float, default=1e-6)
+    ap.add_argument("--warmup", type=int, default=300)
+    ap.add_argument("--inter_w", type=float, default=0.1)
+    ap.add_argument("--state_w", type=float, default=1.0)
+    ap.add_argument("--rot_w", type=float, default=20.0)
+    ap.add_argument("--trans_w", type=float, default=1.0)
+    ap.add_argument("--pts_w", type=float, default=1.0)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--val_clips", type=int, default=8, help="per validation dataset")
+    ap.add_argument("--val_views", type=int, default=8)
+    ap.add_argument("--val_every", type=int, default=1000)
+    ap.add_argument("--resume", action="store_true")
+    a = ap.parse_args()
+    os.makedirs(a.out_dir, exist_ok=True)
+    dev = "cuda"
+    torch.manual_seed(0)
+
+    ck_s, ssd = load_sd(a.student)
+    ck_c, csd = load_sd(a.cut3r)
+    K, S = a.blocks, a.dec_steps
+
+    # ---- teacher: CUT3R as is
+    teacher = eval(ck_c["args"].model)
+    teacher.load_state_dict(csd, strict=True)  # falls back to size-matched keys (ray-map encoder naming)
+    tsd = teacher.state_dict()
+    bad = [k for k in tsd if not k.startswith("enc_blocks_ray_map.") and ".t_proj." not in k
+           and not (k in csd and torch.equal(tsd[k].float(), csd[k].float()))]
+    assert not bad, f"teacher differs from CUT3R outside the (unused) ray-map encoder: {bad[:5]}"
+    del tsd
+    teacher.to(dev).eval().requires_grad_(False)
+    n_dec = len(teacher.dec_blocks)
+    assert S == n_dec == teacher.dec_num_steps_img, "student unrolls as many steps as CUT3R has blocks"
+
+    # ---- student: varpass_p8 with a K-block shared decoder
+    ms = ck_s["args"].model
+    for k, v in (("dec_num_blocks_img", K), ("dec_num_blocks_state", K), ("dec_num_steps_img", S),
+                 ("dec_num_steps_state", S), ("dec_use_tbptl", False), ("dec_t_scale", not a.no_t_scale)):
+        ms = set_field(ms, k, v)
+    student = eval(ms)
+    sd = {k: v for k, v in ssd.items() if not k.startswith(("dec_blocks.", "dec_blocks_state."))}
+    for br in ("dec_blocks", "dec_blocks_state"):
+        for j in range(K):
+            src = list(range(j, n_dec, K)) if a.init == "avg" else [j]
+            names = {k[len(f"{br}.{src[0]}."):] for k in csd if k.startswith(f"{br}.{src[0]}.")}
+            for nm in names:
+                sd[f"{br}.{j}.{nm}"] = torch.stack([csd[f"{br}.{i}.{nm}"].float() for i in src]).mean(0)
+    missing, unexpected = student.load_state_dict(sd, strict=False)
+    assert not unexpected, unexpected[:5]
+    assert all(".t_proj." in k for k in missing), [k for k in missing if ".t_proj." not in k][:5]
+    if not a.no_t_scale:  # load_state_dict leaves t_proj as built; make sure it is the identity
+        for blk in list(student.dec_blocks) + list(student.dec_blocks_state):
+            blk.reset_t_proj()
+    # Everything outside the decoder must be CUT3R's (encoder excepted), or the comparison is not clean.
+    for k, v in student.state_dict().items():
+        if k.startswith(("pose_retriever.", "downstream_head.", "register_tokens.", "decoder_embed_state.", "pose_token")):
+            assert torch.equal(v.cpu().float(), csd[k].float()), f"{k} differs from CUT3R"
+    student.to(dev)
+    student.gradient_checkpointing = True
+    student.requires_grad_(False)
+    params = [p for n, p in student.named_parameters() if n.startswith(TRAIN_PREFIXES)]
+    for p in params:
+        p.requires_grad_(True)
+    n_tr = sum(p.numel() for p in params)
+    n_dec_s = sum(p.numel() for n, p in student.named_parameters() if n.startswith(("dec_blocks.", "dec_blocks_state.")))
+    n_dec_t = sum(p.numel() for n, p in teacher.named_parameters() if n.startswith(("dec_blocks.", "dec_blocks_state.")))
+    print(f"K={K} x {S} steps, init={a.init}, t_scale={not a.no_t_scale}: decoder blocks {n_dec_s / 1e6:.1f} M "
+          f"(CUT3R {n_dec_t / 1e6:.1f} M), trainable {n_tr / 1e6:.1f} M, "
+          f"student total {sum(p.numel() for p in student.parameters()) / 1e6:.1f} M", flush=True)
+    del ssd, csd
+    taps = sorted({S * 2 // 4, S * 3 // 4, S})
+
+    # ---- data
+    cfg = OmegaConf.load(a.config)
+    cfg.num_views = a.views
+    cy = OmegaConf.to_container(cfg, resolve=True)
+    cfg_v = OmegaConf.load(a.config)
+    cfg_v.num_views = a.val_views
+    cfg_v.resolution = "(512, 384)"  # one aspect ratio: the plain (unbatched) loader needs a single resolution
+    cv = OmegaConf.to_container(cfg_v, resolve=True)
+    val_str = " + ".join(f"{a.val_clips} @ " + cv[d].replace("allow_repeat=True", "allow_repeat=False")
+                         .replace("transform=SeqColorJitter", "transform=ImgNorm")[:-1] + ", seed=777)" for d in VAL_SETS)
+    vloader = get_data_loader(val_str, batch_size=1, num_workers=4, pin_mem=False, shuffle=False,
+                              drop_last=False, accelerator=None)
+    for obj in (vloader.dataset, getattr(vloader, "sampler", None), getattr(vloader, "batch_sampler", None)):
+        if obj is not None and hasattr(obj, "set_epoch"):
+            obj.set_epoch(0)
+    val = []
+    for views in vloader:
+        name = views[0].get("dataset", ["val"])
+        name = str(name[0] if isinstance(name, (list, tuple)) else name)
+        val.append((name, [{k: x for k, x in v.items() if torch.is_tensor(x) and k in ("img", "true_shape", "ray_map")} for v in views]))
+    print(f"validation: {len(val)} clips x {a.val_views} views", flush=True)
+
+    @torch.no_grad()
+    def validate():
+        student.eval()
+        rot, pts, tok, per = [], [], [], {}
+        for name, views in val:
+            vw = prep(views, dev)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                tf = rollout(teacher, vw, False)
+                sf = rollout(student, vw, False)
+            for i, ((sr, sl, _), (tr, tl, _)) in enumerate(zip(sf, tf)):
+                tok.append(F.cosine_similarity(sl[-1].float(), tl[-1].float(), dim=-1).mean().item())
+                pts.append(rel_l1(sr["pts3d_in_other_view"], tr["pts3d_in_other_view"]).item())
+                if i:
+                    e = quat_angle_deg(sr["camera_pose"][:, 3:7], tr["camera_pose"][:, 3:7]).item()
+                    rot.append(e); per.setdefault(name, []).append(e)
+        student.train()
+        r = torch.tensor(rot)
+        out = dict(rot_med=round(r.median().item(), 3), rot_mean=round(r.mean().item(), 3),
+                   rot_p90=round(r.quantile(0.9).item(), 3), rot_gt5=round((r > 5).float().mean().item(), 4),
+                   pts=round(sum(pts) / len(pts), 4), tok_cos=round(sum(tok) / len(tok), 4))
+        out["rot_mean_by_set"] = {k: round(sum(v) / len(v), 2) for k, v in per.items()}
+        return out
+
+    log = open(os.path.join(a.out_dir, "log.txt"), "a")
+
+    def note(msg):
+        print(msg, flush=True); log.write(msg + "\n"); log.flush()
+
+    note(f"args {vars(a)}")
+    step0, best = 0, None
+    opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.05)
+    last = os.path.join(a.out_dir, "last.pth")
+    if a.resume and os.path.exists(last):
+        ck = torch.load(last, map_location="cpu", weights_only=False)
+        student.load_state_dict(ck["model"], strict=True)
+        opt.load_state_dict(ck["opt"]); step0, best = ck["step"], ck.get("best")
+        note(f"resumed at step {step0}")
+
+    def save(path, step, extra):
+        torch.save({"model": {k: v for k, v in student.state_dict().items()}, "args": _ap.Namespace(model=ms),
+                    "step": step, "distill": vars(a), **extra}, path)
+
+    v = validate()
+    note(f"step {step0} val {v}")
+    if a.init_only:
+        return
+
+    def lr_at(s):
+        if s < a.warmup:
+            return a.lr * (s + 1) / a.warmup
+        q = (s - a.warmup) / max(1, a.steps - a.warmup)
+        return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * q))
+
+    loader = get_data_loader(cy["train_dataset"], batch_size=a.batch, num_workers=a.workers,
+                             pin_mem=False, shuffle=True, drop_last=True, accelerator=None)
+    step, epoch, t0, run = step0, 0, time.time(), []
+    student.train()
+    while step < a.steps:
+        bs = getattr(loader, "batch_sampler", None)
+        for obj in (loader.dataset, bs, getattr(bs, "batch_sampler", None), getattr(bs, "sampler", None),
+                    getattr(loader, "sampler", None)):
+            if obj is not None and hasattr(obj, "set_epoch"):
+                obj.set_epoch(epoch)
+        for views in loader:
+            if step >= a.steps:
+                break
+            vw = prep([{k: x for k, x in v.items() if torch.is_tensor(x) and k in ("img", "true_shape", "ray_map")}
+                       for v in views], dev)
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                tf = rollout(teacher, vw, False)
+                sf = rollout(student, vw, True)
+                loss, parts = 0.0, {}
+                for s_, t_ in zip(sf, tf):
+                    l, p = frame_loss(s_, t_, a, taps)
+                    loss = loss + l / len(sf)
+                    for k, x in p.items():
+                        parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
+            if not torch.isfinite(loss):
+                note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
+                continue
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step(); step += 1
+            run.append([loss.item()] + [parts[k] for k in ("tok", "state", "rot", "trans", "pts")])
+            if step % 50 == 0:
+                m = torch.tensor(run).mean(0).tolist(); run = []
+                dt = time.time() - t0; t0 = time.time()
+                note(f"step {step} loss {m[0]:.4f} tok {m[1]:.4f} state {m[2]:.4f} rot {m[3]:.5f} trans {m[4]:.4f} "
+                     f"pts {m[5]:.4f} lr {lr_at(step):.2e} gnorm {gn:.2f} {dt / 50:.2f} s/step "
+                     f"mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G")
+            if step % a.val_every == 0 or step == a.steps:
+                v = validate()
+                note(f"step {step} val {v}")
+                score = v["rot_mean"]
+                if best is None or score < best:
+                    best = score
+                    save(os.path.join(a.out_dir, "decoder.pth"), step, {"val": v})
+                torch.save({"model": student.state_dict(), "opt": opt.state_dict(), "step": step, "best": best}, last)
+        epoch += 1
+    save(os.path.join(a.out_dir, "decoder_final.pth"), step, {"val": v})
+    note(f"done {step} best rot_mean {best}")
+
+
+if __name__ == "__main__":
+    main()

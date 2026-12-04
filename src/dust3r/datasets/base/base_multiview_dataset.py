@@ -72,6 +72,13 @@ class BaseMultiViewDataset(EasyDataset):
                 cache_name = f".scan_{cls.__name__}_{split}.pkl"
                 cache_dir = root if osp.isdir(root) else osp.dirname(root.rstrip('/'))
                 cache_path = osp.join(cache_dir, cache_name)
+                # Once H5VFS has registered a root (any earlier dataset built from it in
+                # this process), osp.isdir(root) turns True for a root that exists only
+                # inside its .h5, and the cache is looked for inside it: a miss and a
+                # full rescan over the h5.  Fall back to the cache next to the root.
+                beside = osp.join(osp.dirname(root.rstrip('/')), cache_name)
+                if not osp.exists(cache_path) and osp.exists(beside):
+                    cache_path = beside
 
             if cache_path and osp.exists(cache_path):
                 try:
