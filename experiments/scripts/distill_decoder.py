@@ -86,18 +86,64 @@ def prep(views, dev):
     return out
 
 
-def rollout(model, views, grad):
-    """Run a clip; per frame: head outputs, image-token layers, new state."""
+def rollout(model, views, grad, record=None):
+    """Run a clip; per frame: head outputs, image-token layers, new state.
+
+    record: a list that receives, per frame, the decoder's inputs and all its layers (both
+    branches), for the teacher-forced loss."""
     with torch.no_grad():
         (feat, pos, shape), (init_state, init_mem, state, state_pos, mem) = model._forward_encoder(views)
     frames = []
-    with torch.set_grad_enabled(grad):
-        for i in range(len(views)):
-            res, (state, mem), layers = model._forward_decoder_step(
-                views, i, feat[i], pos[i], shape[i], init_state, init_mem, state, state_pos, mem,
-                return_decoder_layers=True)
-            frames.append((res, layers["image_layers"], state))
+    if record is not None:
+        orig = model._decoder
+
+        def spy(*args):
+            out = orig(*args)
+            record.append((args, out[0], out[1]))  # (f_state, pos_state, f_img, pos_img, f_pose, pos_pose), state_layers, image_layers
+            return out
+        model._decoder = spy
+    try:
+        with torch.set_grad_enabled(grad):
+            for i in range(len(views)):
+                res, (state, mem), layers = model._forward_decoder_step(
+                    views, i, feat[i], pos[i], shape[i], init_state, init_mem, state, state_pos, mem,
+                    return_decoder_layers=True)
+                frames.append((res, layers["image_layers"], state))
+    finally:
+        if record is not None:
+            del model._decoder
     return frames
+
+
+def teacher_forced_loss(student, teacher, rec, a):
+    """Every step of the shared decoder fed with CUT3R's own input to that step.
+
+    Block (s % K) of each branch, given CUT3R's state and image tokens after step s-1, must give
+    CUT3R's tokens after step s.  Direct per-step targets, as in a block-wise (RAPTOR-style)
+    distillation; the free-running loss only sees where the whole chain ends up."""
+    from torch.utils.checkpoint import checkpoint
+    (f_state, pos_state, f_img, pos_img, f_pose, pos_pose), st_l, im_l = rec
+    S = len(im_l) - 1
+    with torch.no_grad():
+        x0 = teacher.decoder_embed(f_img)
+        if f_pose is not None:
+            x0 = torch.cat([f_pose, x0], dim=1)
+            pos_img = torch.cat([pos_pose, pos_img], dim=1)
+    Kimg, Kst = len(student.dec_blocks), len(student.dec_blocks_state)
+    t_on = bool(getattr(student, "dec_t_scale", False))
+    tok = ptok = st = 0.0
+    for s in range(S):
+        img_in = x0 if s == 0 else im_l[s]
+        st_in = st_l[s]
+        t = img_in.new_full((img_in.shape[0],), s / max(1, S - 1)) if t_on else None
+        o_st = checkpoint(student.dec_blocks_state[s % Kst], st_in, img_in, pos_state, pos_img, t, use_reentrant=False)[0]
+        o_im = checkpoint(student.dec_blocks[s % Kimg], img_in, st_in, pos_img, pos_state, t, use_reentrant=False)[0]
+        if s == S - 1:  # the decoder's last layer is normalised
+            o_st, o_im = student.dec_norm_state(o_st), student.dec_norm(o_im)
+        tok = tok + cos_loss(o_im, im_l[s + 1])
+        ptok = ptok + cos_loss(o_im[:, 0], im_l[s + 1][:, 0])
+        st = st + cos_loss(o_st, st_l[s + 1])
+    return (tok + a.ptok_w * ptok + a.state_w * st) / S, dict(tf_tok=tok / S, tf_ptok=ptok / S, tf_state=st / S)
 
 
 def cos_loss(s, t):
@@ -122,14 +168,19 @@ def frame_loss(sf, tf, a, taps):
     if a.inter_w:
         others = [k for k in range(1, n) if k not in taps]
         tok = tok + a.inter_w * sum(cos_loss(sl[k], tl[k]) for k in others) / max(1, len(others))
+    # The pose comes from ONE token (index 0) of ~770; in the mean above it weighs nothing
+    # (v1 of this script: all-token cosine 0.957, pose-token cosine ~0.6).  Match it on its own.
+    ptok = sum(cos_loss(sl[k][:, 0], tl[k][:, 0]) for k in taps) / len(taps)
     st = cos_loss(ss, ts)
-    qs, qt = sr["camera_pose"][:, 3:7].float(), tr["camera_pose"][:, 3:7].float()
-    rot = (1 - (F.normalize(qs, dim=-1) * F.normalize(qt, dim=-1)).sum(-1).abs()).mean()
+    # Rotation: distance between unit quaternions up to sign, ~ angle/2 in radians.  Linear in the
+    # angle; v1 used 1 - |<qs, qt>| ~ angle^2 / 8, whose gradient vanished under the clipping.
+    qs, qt = F.normalize(sr["camera_pose"][:, 3:7].float(), dim=-1), F.normalize(tr["camera_pose"][:, 3:7].float(), dim=-1)
+    rot = torch.minimum((qs - qt).norm(dim=-1), (qs + qt).norm(dim=-1)).mean()
     tt = tr["camera_pose"][:, :3].float()
     trans = (sr["camera_pose"][:, :3].float() - tt).norm(dim=-1).mean() / (tt.norm(dim=-1).mean() + 1e-2)
     pts = rel_l1(sr["pts3d_in_self_view"], tr["pts3d_in_self_view"]) + rel_l1(sr["pts3d_in_other_view"], tr["pts3d_in_other_view"])
-    parts = dict(tok=tok, state=st, rot=rot, trans=trans, pts=pts)
-    loss = tok + a.state_w * st + a.rot_w * rot + a.trans_w * trans + a.pts_w * pts
+    parts = dict(tok=tok, ptok=ptok, state=st, rot=rot, trans=trans, pts=pts)
+    loss = tok + a.ptok_w * ptok + a.state_w * st + a.rot_w * rot + a.trans_w * trans + a.pts_w * pts
     return loss, parts
 
 
@@ -152,9 +203,12 @@ def main():
     ap.add_argument("--warmup", type=int, default=300)
     ap.add_argument("--inter_w", type=float, default=0.1)
     ap.add_argument("--state_w", type=float, default=1.0)
-    ap.add_argument("--rot_w", type=float, default=20.0)
+    ap.add_argument("--ptok_w", type=float, default=1.0, help="pose token (index 0) at the head taps")
+    ap.add_argument("--rot_w", type=float, default=5.0)
     ap.add_argument("--trans_w", type=float, default=1.0)
     ap.add_argument("--pts_w", type=float, default=1.0)
+    ap.add_argument("--tf_steps", type=int, default=0,
+                    help="first N steps: teacher-forced per-step loss only (no free-running rollout)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--val_clips", type=int, default=8, help="per validation dataset")
     ap.add_argument("--val_views", type=int, default=8)
@@ -244,7 +298,7 @@ def main():
     @torch.no_grad()
     def validate():
         student.eval()
-        rot, pts, tok, per = [], [], [], {}
+        rot, pts, tok, ptok, per = [], [], [], [], {}
         for name, views in val:
             vw = prep(views, dev)
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -252,6 +306,7 @@ def main():
                 sf = rollout(student, vw, False)
             for i, ((sr, sl, _), (tr, tl, _)) in enumerate(zip(sf, tf)):
                 tok.append(F.cosine_similarity(sl[-1].float(), tl[-1].float(), dim=-1).mean().item())
+                ptok.append(F.cosine_similarity(sl[-1][:, 0].float(), tl[-1][:, 0].float(), dim=-1).mean().item())
                 pts.append(rel_l1(sr["pts3d_in_other_view"], tr["pts3d_in_other_view"]).item())
                 if i:
                     e = quat_angle_deg(sr["camera_pose"][:, 3:7], tr["camera_pose"][:, 3:7]).item()
@@ -260,7 +315,8 @@ def main():
         r = torch.tensor(rot)
         out = dict(rot_med=round(r.median().item(), 3), rot_mean=round(r.mean().item(), 3),
                    rot_p90=round(r.quantile(0.9).item(), 3), rot_gt5=round((r > 5).float().mean().item(), 4),
-                   pts=round(sum(pts) / len(pts), 4), tok_cos=round(sum(tok) / len(tok), 4))
+                   pts=round(sum(pts) / len(pts), 4), tok_cos=round(sum(tok) / len(tok), 4),
+                   pose_tok_cos=round(sum(ptok) / len(ptok), 4))
         out["rot_mean_by_set"] = {k: round(sum(v) / len(v), 2) for k, v in per.items()}
         return out
 
@@ -312,14 +368,26 @@ def main():
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                tf = rollout(teacher, vw, False)
-                sf = rollout(student, vw, True)
-                loss, parts = 0.0, {}
-                for s_, t_ in zip(sf, tf):
-                    l, p = frame_loss(s_, t_, a, taps)
-                    loss = loss + l / len(sf)
-                    for k, x in p.items():
-                        parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
+                if step < a.tf_steps:
+                    rec = []
+                    with torch.no_grad():
+                        rollout(teacher, vw, False, record=rec)
+                    loss, parts = 0.0, {k: 0.0 for k in ("tok", "ptok", "state", "rot", "trans", "pts")}
+                    for r in rec:
+                        l, p = teacher_forced_loss(student, teacher, r, a)
+                        loss = loss + l / len(rec)
+                        for k, x in p.items():
+                            parts[k] = parts.get(k, 0.0) + x.item() / len(rec)
+                    parts["tok"], parts["ptok"], parts["state"] = parts["tf_tok"], parts["tf_ptok"], parts["tf_state"]
+                else:
+                    tf = rollout(teacher, vw, False)
+                    sf = rollout(student, vw, True)
+                    loss, parts = 0.0, {}
+                    for s_, t_ in zip(sf, tf):
+                        l, p = frame_loss(s_, t_, a, taps)
+                        loss = loss + l / len(sf)
+                        for k, x in p.items():
+                            parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
             if not torch.isfinite(loss):
                 note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
                 continue
@@ -327,12 +395,12 @@ def main():
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step(); step += 1
-            run.append([loss.item()] + [parts[k] for k in ("tok", "state", "rot", "trans", "pts")])
+            run.append([loss.item()] + [parts[k] for k in ("tok", "ptok", "state", "rot", "trans", "pts")])
             if step % 50 == 0:
                 m = torch.tensor(run).mean(0).tolist(); run = []
                 dt = time.time() - t0; t0 = time.time()
-                note(f"step {step} loss {m[0]:.4f} tok {m[1]:.4f} state {m[2]:.4f} rot {m[3]:.5f} trans {m[4]:.4f} "
-                     f"pts {m[5]:.4f} lr {lr_at(step):.2e} gnorm {gn:.2f} {dt / 50:.2f} s/step "
+                note(f"step {step} loss {m[0]:.4f} tok {m[1]:.4f} ptok {m[2]:.4f} state {m[3]:.4f} rot {m[4]:.5f} "
+                     f"trans {m[5]:.4f} pts {m[6]:.4f} lr {lr_at(step):.2e} gnorm {gn:.2f} {dt / 50:.2f} s/step "
                      f"mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G")
             if step % a.val_every == 0 or step == a.steps:
                 v = validate()
