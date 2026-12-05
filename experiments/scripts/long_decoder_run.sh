@@ -25,7 +25,7 @@ for st in $STAGES; do
     run "ddec_long_K${K}_$i" python experiments/scripts/distill_decoder.py --blocks "$K" --init_ckpt "$INIT" \
       --config experiments/configs/joint_ft_cut3r_vary_bf16.yaml \
       --student ../dataset/disk14tb/loopcut3r_runs/varpass_bench/varpass_p8.pth --cut3r checkpoints/cut3r_looptree.pth \
-      --views "$V" --batch "$B" --steps "$N" --lr "$LR" --warmup 500 --val_views 24 --val_clips 4 --val_every 2000 \
+      --views "$V" --batch "$B" --steps "$N" --lr "$LR" --warmup 500 --val_views 24 --val_clips 4 --val_every 2000 --workers 4 \
       --out_dir "$O/long_K$K/$S" --resume > "$L/$S.out" 2>&1
     sleep 5; find /dev/shm -maxdepth 1 -name 'torch_*' -user "$(id -u)" -delete 2>/dev/null
     if [ ! -f "$L/$S/decoder_final.pth" ]; then
