@@ -214,6 +214,8 @@ def main():
     ap.add_argument("--val_views", type=int, default=8)
     ap.add_argument("--val_every", type=int, default=1000)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init_ckpt", default=None,
+                    help="start from a distilled decoder (decoder*.pth of the same K) instead of the CUT3R init")
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     dev = "cuda"
@@ -254,6 +256,11 @@ def main():
     if not a.no_t_scale:  # load_state_dict leaves t_proj as built; make sure it is the identity
         for blk in list(student.dec_blocks) + list(student.dec_blocks_state):
             blk.reset_t_proj()
+    if a.init_ckpt:
+        ck_i = torch.load(a.init_ckpt, map_location="cpu", weights_only=False)
+        student.load_state_dict(ck_i["model"], strict=True)
+        print(f"init from {a.init_ckpt} (step {ck_i.get('step')})", flush=True)
+        del ck_i
     # Everything outside the decoder must be CUT3R's (encoder excepted), or the comparison is not clean.
     for k, v in student.state_dict().items():
         if k.startswith(("pose_retriever.", "downstream_head.", "register_tokens.", "decoder_embed_state.", "pose_token")):
