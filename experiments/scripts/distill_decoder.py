@@ -214,6 +214,9 @@ def main():
     ap.add_argument("--val_views", type=int, default=8)
     ap.add_argument("--val_every", type=int, default=1000)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--interval_scale", type=float, default=1.0,
+                    help="multiply every training dataset's max_interval (largest frame gap in a clip); "
+                         "the ScanNet benchmark takes every 90th frame, training at most every 30th")
     ap.add_argument("--init_ckpt", default=None,
                     help="start from a distilled decoder (decoder*.pth of the same K) instead of the CUT3R init")
     a = ap.parse_args()
@@ -359,6 +362,23 @@ def main():
 
     loader = get_data_loader(cy["train_dataset"], batch_size=a.batch, num_workers=a.workers,
                              pin_mem=False, shuffle=True, drop_last=True, accelerator=None)
+    if a.interval_scale != 1.0:
+        seen, changed = set(), []
+        def walk(o, depth=0):
+            if o is None or id(o) in seen or depth > 200:
+                return
+            seen.add(id(o))
+            if isinstance(getattr(o, "max_interval", None), int):
+                old = o.max_interval
+                o.max_interval = max(1, int(round(old * a.interval_scale)))
+                changed.append(f"{type(o).__name__} {old}->{o.max_interval}")
+            for attr in ("dataset", "datasets", "dataset1", "dataset2"):
+                sub = getattr(o, attr, None)
+                for x in (sub if isinstance(sub, (list, tuple)) else [sub]):
+                    walk(x, depth + 1)
+        walk(loader.dataset)
+        note(f"interval_scale {a.interval_scale}: {', '.join(changed)}")
+        assert changed, "no dataset with max_interval found"
     step, epoch, t0, run = step0, 0, time.time(), []
     student.train()
     while step < a.steps:
