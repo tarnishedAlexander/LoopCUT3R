@@ -35,6 +35,9 @@ ap.add_argument("--timed", type=int, default=5)
 ap.add_argument("--out", default=None)
 ap.add_argument("--num_steps", type=int, default=None,
                 help="recurrent encoder only: override the number of passes stored in the checkpoint")
+ap.add_argument("--ignore_prefix", nargs="*", default=[],
+                help="checkpoint keys to leave out of the load check, e.g. enc_blocks_ray_map "
+                     "(CUT3R's ray-map encoder is named differently here and unused on images)")
 args = ap.parse_args()
 
 sys.path.insert(0, args.repo)
@@ -55,7 +58,7 @@ sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
 sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}  # DataParallel
 msd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
 missing = [k for k in msd if k not in sd]
-unexpected = [k for k in sd if k not in msd]
+unexpected = [k for k in sd if k not in msd and not k.startswith(tuple(args.ignore_prefix))]
 different = [k for k in msd if k in sd and
              (msd[k].shape != sd[k].shape or not torch.equal(msd[k].float(), sd[k].float()))]
 print(f"[load] missing={len(missing)} unexpected={len(unexpected)} different={len(different)}", flush=True)

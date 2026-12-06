@@ -92,6 +92,19 @@ def parse_args():
         ),
     )
 
+    parser.add_argument(
+        "--enc_loops",
+        type=int,
+        default=None,
+        help="Recurrent encoder only: number of passes of the shared blocks (default: as trained).",
+    )
+    parser.add_argument(
+        "--dec_loops",
+        type=int,
+        default=None,
+        help="Shared decoder only: number of passes of the decoder blocks, both branches (default: as trained).",
+    )
+
     return parser.parse_args()
 
 
@@ -385,6 +398,13 @@ def run_inference(args):
     print(f"Loading model from {args.model_path}...")
     model = ARCroco3DStereo.from_pretrained(args.model_path, model_cfg_str=args.model_cfg).to(device)
     model.eval()
+    if args.enc_loops is not None:
+        model.num_steps = args.enc_loops
+    if args.dec_loops is not None:
+        model.dec_num_steps_img = model.dec_num_steps_state = args.dec_loops
+        model.dec_depth = model.dec_depth_state = args.dec_loops
+    print(f"loops: encoder {getattr(model, 'num_steps', None)}, "
+          f"decoder {getattr(model, 'dec_num_steps_img', None)}/{getattr(model, 'dec_num_steps_state', None)}")
 
     # Run inference.
     print("Running inference...")
