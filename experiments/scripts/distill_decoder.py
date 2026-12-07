@@ -115,6 +115,44 @@ def rollout(model, views, grad, record=None):
     return frames
 
 
+def detach_tree(x):
+    if torch.is_tensor(x):
+        return x.detach()
+    if isinstance(x, (list, tuple)):
+        return type(x)(detach_tree(y) for y in x)
+    if isinstance(x, dict):
+        return {k: detach_tree(y) for k, y in x.items()}
+    return x
+
+
+def student_windowed(model, views, tf, a, taps, window):
+    """Truncated BPTT over a long clip: the student runs every frame on its own recurrent state,
+    but backward() is called every `window` frames and the state (and pose memory) is detached
+    there, so activations of only one window are alive at a time.  Gradients of all windows are
+    accumulated into one optimiser step, with the same per-frame weighting (1/n) as the full loss.
+    Returns (loss value or None if non-finite, loss parts)."""
+    with torch.no_grad():
+        (feat, pos, shape), (init_state, init_mem, state, state_pos, mem) = model._forward_encoder(views)
+    n, total, parts = len(views), 0.0, {}
+    for w0 in range(0, n, window):
+        wl = 0.0
+        for i in range(w0, min(n, w0 + window)):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                res, (state, mem), layers = model._forward_decoder_step(
+                    views, i, feat[i], pos[i], shape[i], init_state, init_mem, state, state_pos, mem,
+                    return_decoder_layers=True)
+                l, p = frame_loss((res, layers["image_layers"], state), tf[i], a, taps)
+            wl = wl + l / n
+            for k, x in p.items():
+                parts[k] = parts.get(k, 0.0) + x.item() / n
+        if not torch.isfinite(wl):
+            return None, parts
+        wl.backward()
+        total += wl.item()
+        state, mem = detach_tree(state), detach_tree(mem)
+    return total, parts
+
+
 def teacher_forced_loss(student, teacher, rec, a):
     """Every step of the shared decoder fed with CUT3R's own input to that step.
 
@@ -217,6 +255,9 @@ def main():
     ap.add_argument("--interval_scale", type=float, default=1.0,
                     help="multiply every training dataset's max_interval (largest frame gap in a clip); "
                          "the ScanNet benchmark takes every 90th frame, training at most every 30th")
+    ap.add_argument("--window", type=int, default=0,
+                    help="truncated BPTT: backward every N frames of the clip and detach the recurrent state "
+                         "(0 = backprop through the whole clip)")
     ap.add_argument("--init_ckpt", default=None,
                     help="start from a distilled decoder (decoder*.pth of the same K) instead of the CUT3R init")
     a = ap.parse_args()
@@ -394,32 +435,43 @@ def main():
                        for v in views], dev)
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                if step < a.tf_steps:
-                    rec = []
-                    with torch.no_grad():
-                        rollout(teacher, vw, False, record=rec)
-                    loss, parts = 0.0, {k: 0.0 for k in ("tok", "ptok", "state", "rot", "trans", "pts")}
-                    for r in rec:
-                        l, p = teacher_forced_loss(student, teacher, r, a)
-                        loss = loss + l / len(rec)
-                        for k, x in p.items():
-                            parts[k] = parts.get(k, 0.0) + x.item() / len(rec)
-                    parts["tok"], parts["ptok"], parts["state"] = parts["tf_tok"], parts["tf_ptok"], parts["tf_state"]
-                else:
+            if a.window and step >= a.tf_steps:
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                     tf = rollout(teacher, vw, False)
-                    sf = rollout(student, vw, True)
-                    loss, parts = 0.0, {}
-                    for s_, t_ in zip(sf, tf):
-                        l, p = frame_loss(s_, t_, a, taps)
-                        loss = loss + l / len(sf)
-                        for k, x in p.items():
-                            parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
-            if not torch.isfinite(loss):
-                note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
-                continue
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+                opt.zero_grad(set_to_none=True)
+                lv, parts = student_windowed(student, vw, tf, a, taps, a.window)
+                del tf
+                if lv is None:
+                    note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
+                    continue
+                loss = torch.tensor(lv)
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    if step < a.tf_steps:
+                        rec = []
+                        with torch.no_grad():
+                            rollout(teacher, vw, False, record=rec)
+                        loss, parts = 0.0, {k: 0.0 for k in ("tok", "ptok", "state", "rot", "trans", "pts")}
+                        for r in rec:
+                            l, p = teacher_forced_loss(student, teacher, r, a)
+                            loss = loss + l / len(rec)
+                            for k, x in p.items():
+                                parts[k] = parts.get(k, 0.0) + x.item() / len(rec)
+                        parts["tok"], parts["ptok"], parts["state"] = parts["tf_tok"], parts["tf_ptok"], parts["tf_state"]
+                    else:
+                        tf = rollout(teacher, vw, False)
+                        sf = rollout(student, vw, True)
+                        loss, parts = 0.0, {}
+                        for s_, t_ in zip(sf, tf):
+                            l, p = frame_loss(s_, t_, a, taps)
+                            loss = loss + l / len(sf)
+                            for k, x in p.items():
+                                parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
+                if not torch.isfinite(loss):
+                    note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
+                    continue
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step(); step += 1
             run.append([loss.item()] + [parts[k] for k in ("tok", "ptok", "state", "rot", "trans", "pts")])
