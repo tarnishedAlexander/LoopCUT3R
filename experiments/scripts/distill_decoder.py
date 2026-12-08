@@ -232,6 +232,9 @@ def main():
     ap.add_argument("--no_t_scale", action="store_true", help="no per-step FiLM conditioning")
     ap.add_argument("--init", choices=["avg", "first"], default="avg")
     ap.add_argument("--init_only", action="store_true")
+    ap.add_argument("--init_group", type=int, default=0,
+                    help="with --init avg: block j starts as the mean of CUT3R blocks i with i %% G == j %% G "
+                         "(e.g. --blocks 12 --init_group 6: untied blocks with the K=6 shared decoder's init)")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--views", type=int, default=6, help="frames per training clip")
     ap.add_argument("--steps", type=int, default=8000)
@@ -290,7 +293,8 @@ def main():
     sd = {k: v for k, v in ssd.items() if not k.startswith(("dec_blocks.", "dec_blocks_state."))}
     for br in ("dec_blocks", "dec_blocks_state"):
         for j in range(K):
-            src = list(range(j, n_dec, K)) if a.init == "avg" else [j]
+            G = a.init_group or K
+            src = list(range(j % G, n_dec, G)) if a.init == "avg" else [j]
             names = {k[len(f"{br}.{src[0]}."):] for k in csd if k.startswith(f"{br}.{src[0]}.")}
             for nm in names:
                 sd[f"{br}.{j}.{nm}"] = torch.stack([csd[f"{br}.{i}.{nm}"].float() for i in src]).mean(0)
@@ -318,7 +322,7 @@ def main():
     n_tr = sum(p.numel() for p in params)
     n_dec_s = sum(p.numel() for n, p in student.named_parameters() if n.startswith(("dec_blocks.", "dec_blocks_state.")))
     n_dec_t = sum(p.numel() for n, p in teacher.named_parameters() if n.startswith(("dec_blocks.", "dec_blocks_state.")))
-    print(f"K={K} x {S} steps, init={a.init}, t_scale={not a.no_t_scale}: decoder blocks {n_dec_s / 1e6:.1f} M "
+    print(f"K={K} x {S} steps, init={a.init}{f'/group {a.init_group}' if a.init_group else ''}, t_scale={not a.no_t_scale}: decoder blocks {n_dec_s / 1e6:.1f} M "
           f"(CUT3R {n_dec_t / 1e6:.1f} M), trainable {n_tr / 1e6:.1f} M, "
           f"student total {sum(p.numel() for p in student.parameters()) / 1e6:.1f} M", flush=True)
     del ssd, csd
