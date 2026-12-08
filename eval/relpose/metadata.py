@@ -63,6 +63,20 @@ dataset_metadata = {
         "skip_condition": None,  # lambda save_dir, seq: os.path.exists(os.path.join(save_dir, seq)),
         "process_func": lambda args, img_path: process_scannet(args, img_path),
     },
+    "7scenes": {  # held-out: 7-Scenes test split, every 20th frame (eval/relpose/prepare_7scenes.py)
+        "img_path": "data/7scenes_pose",
+        "mask_path": None,
+        "dir_path_func": lambda img_path, seq: os.path.join(img_path, seq, "color_90"),
+        "gt_traj_func": lambda img_path, anno_path, seq: os.path.join(
+            img_path, seq, "pose_90.txt"
+        ),
+        "traj_format": "replica",
+        "seq_list": None,
+        "full_seq": True,
+        "mask_path_seq_func": lambda mask_path, seq: None,
+        "skip_condition": None,
+        "process_func": lambda args, img_path: process_scannet(args, img_path),
+    },
     "scannet-257": {
         "img_path": "data/scannetv2_3_257",
         "mask_path": None,

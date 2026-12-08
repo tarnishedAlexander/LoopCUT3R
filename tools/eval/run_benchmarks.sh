@@ -19,7 +19,8 @@
 # Results go to eval_results/{relpose,video_depth}/<dataset>_<LABEL>.  Then:
 #   python tools/eval/pose_table.py CUT3R LoopCUT3R
 #
-# Environment: SIZE (default 512), TASKS (default "relpose video_depth").
+# Environment: SIZE (default 512), TASKS (default "relpose video_depth"),
+# POSE_DATASETS (default "scannet tum sintel"; "7scenes" is the held-out set).
 # relpose needs evo 1.30.6:  pip install --no-deps evo==1.30.6
 set -uo pipefail
 
@@ -36,7 +37,7 @@ mkdir -p "$LOGS"
 export CUT3R_EVAL_NUM_PROCESSES=1
 
 relpose () {
-  for data in scannet tum sintel; do
+  for data in ${POSE_DATASETS:-scannet tum sintel}; do
     out="$RES/relpose/${data}_${LABEL}"
     echo "--- relpose $LABEL / $data"
     (cd "$REPO" && python "$SHIMS/run_relpose.py" eval/relpose/launch.py \
