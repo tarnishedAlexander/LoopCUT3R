@@ -250,6 +250,10 @@ def main():
     ap.add_argument("--pts_w", type=float, default=1.0)
     ap.add_argument("--tf_steps", type=int, default=0,
                     help="first N steps: teacher-forced per-step loss only (no free-running rollout)")
+    ap.add_argument("--fr_lr", type=float, default=0.0,
+                    help="peak lr of the free-running phase (after --tf_steps): its own 100-step warmup and cosine "
+                         "to --min_lr. 0 = one schedule for the whole run. At 1e-4 the free-running loss "
+                         "(gnorm 10-100) degrades even CUT3R's own decoder; 1e-5 keeps it (distill_dec/probe)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--val_clips", type=int, default=8, help="per validation dataset")
     ap.add_argument("--val_views", type=int, default=8)
@@ -400,6 +404,12 @@ def main():
         return
 
     def lr_at(s):
+        if a.fr_lr and s >= a.tf_steps:
+            r = s - a.tf_steps
+            if r < 100:
+                return a.fr_lr * (r + 1) / 100
+            q = (r - 100) / max(1, a.steps - a.tf_steps - 100)
+            return a.min_lr + 0.5 * (a.fr_lr - a.min_lr) * (1 + math.cos(math.pi * q))
         if s < a.warmup:
             return a.lr * (s + 1) / a.warmup
         q = (s - a.warmup) / max(1, a.steps - a.warmup)
