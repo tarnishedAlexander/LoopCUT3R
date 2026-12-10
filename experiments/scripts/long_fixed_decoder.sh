@@ -50,7 +50,7 @@ docker run --rm --name "recon_longfix_$TAG" -u 0 --gpus all --ipc host -v "$TOP"
   --weights $INIT --output_dir eval_results/mv_recon/$LABEL --model_name ours --size 512; \
   chown -R 1000:1000 eval_results/mv_recon; true"
 S=$L/summary.txt; : > "$S"
-LABELS="CUT3R_looptree VARPASS_p8 DDEC_FRLR_K6 DDEC_FRLR_U12 DDEC_FTWIDE_K6 $LABEL"
+LABELS="CUT3R_looptree VARPASS_p8 DDEC_FRLR_K6 DDEC_FRLR_U12 DDEC_FTWIDE_K6 $( [ $TAG = K6 ] || echo DDEC_LONGFIX_K6 ) $LABEL"
 { echo "== validation per stage (24 views)"
   for d in "$D/longfix_$TAG"/stage*/; do echo "$(basename $d):"; grep -E '^step [0-9]+ val' "$d/log.txt" | tail -2; done
   echo "== depth (Sintel, Bonn)"; echo "$LABEL:"; grep AbsRel "$L/bench"; } >> "$S"
