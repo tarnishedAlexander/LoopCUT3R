@@ -265,6 +265,12 @@ def main():
     ap.add_argument("--window", type=int, default=0,
                     help="truncated BPTT: backward every N frames of the clip and detach the recurrent state "
                          "(0 = backprop through the whole clip)")
+    ap.add_argument("--mix_views", type=int, default=0,
+                    help="second clip source: every --mix_every-th step trains on clips of this many frames "
+                         "instead of --views (0 = off); e.g. replay short clips during a long-clip stage")
+    ap.add_argument("--mix_every", type=int, default=2)
+    ap.add_argument("--mix_interval_scale", type=float, default=None, help="default: --interval_scale")
+    ap.add_argument("--mix_workers", type=int, default=2)
     ap.add_argument("--init_ckpt", default=None,
                     help="start from a distilled decoder (decoder*.pth of the same K) instead of the CUT3R init")
     a = ap.parse_args()
@@ -415,9 +421,7 @@ def main():
         q = (s - a.warmup) / max(1, a.steps - a.warmup)
         return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * q))
 
-    loader = get_data_loader(cy["train_dataset"], batch_size=a.batch, num_workers=a.workers,
-                             pin_mem=False, shuffle=True, drop_last=True, accelerator=None)
-    if a.interval_scale != 1.0:
+    def scale_intervals(ld, scale, tag):
         seen, changed = set(), []
         def walk(o, depth=0):
             if o is None or id(o) in seen or depth > 200:
@@ -425,85 +429,107 @@ def main():
             seen.add(id(o))
             if isinstance(getattr(o, "max_interval", None), int):
                 old = o.max_interval
-                o.max_interval = max(1, int(round(old * a.interval_scale)))
+                o.max_interval = max(1, int(round(old * scale)))
                 changed.append(f"{type(o).__name__} {old}->{o.max_interval}")
             for attr in ("dataset", "datasets", "dataset1", "dataset2"):
                 sub = getattr(o, attr, None)
                 for x in (sub if isinstance(sub, (list, tuple)) else [sub]):
                     walk(x, depth + 1)
-        walk(loader.dataset)
-        note(f"interval_scale {a.interval_scale}: {', '.join(changed)}")
+        walk(ld.dataset)
+        note(f"{tag}interval_scale {scale}: {', '.join(changed)}")
         assert changed, "no dataset with max_interval found"
-    step, epoch, t0, run = step0, 0, time.time(), []
+
+    def epochs(ld):
+        """Batches of a loader forever, re-seeding the samplers every epoch."""
+        epoch = 0
+        while True:
+            bs = getattr(ld, "batch_sampler", None)
+            for obj in (ld.dataset, bs, getattr(bs, "batch_sampler", None), getattr(bs, "sampler", None),
+                        getattr(ld, "sampler", None)):
+                if obj is not None and hasattr(obj, "set_epoch"):
+                    obj.set_epoch(epoch)
+            yield from ld
+            epoch += 1
+
+    loader = get_data_loader(cy["train_dataset"], batch_size=a.batch, num_workers=a.workers,
+                             pin_mem=False, shuffle=True, drop_last=True, accelerator=None)
+    if a.interval_scale != 1.0:
+        scale_intervals(loader, a.interval_scale, "")
+    it_main, it_mix = epochs(loader), None
+    if a.mix_views:
+        cfg_m = OmegaConf.load(a.config)
+        cfg_m.num_views = a.mix_views
+        loader_m = get_data_loader(OmegaConf.to_container(cfg_m, resolve=True)["train_dataset"], batch_size=a.batch,
+                                   num_workers=a.mix_workers, pin_mem=False, shuffle=True, drop_last=True,
+                                   accelerator=None)
+        ms_ = a.interval_scale if a.mix_interval_scale is None else a.mix_interval_scale
+        if ms_ != 1.0:
+            scale_intervals(loader_m, ms_, "mix ")
+        it_mix = epochs(loader_m)
+        note(f"mix: every {a.mix_every}th step a {a.mix_views}-frame clip (interval x{ms_}) instead of {a.views}")
+    step, t0, run = step0, time.time(), []
     student.train()
     while step < a.steps:
-        bs = getattr(loader, "batch_sampler", None)
-        for obj in (loader.dataset, bs, getattr(bs, "batch_sampler", None), getattr(bs, "sampler", None),
-                    getattr(loader, "sampler", None)):
-            if obj is not None and hasattr(obj, "set_epoch"):
-                obj.set_epoch(epoch)
-        for views in loader:
-            if step >= a.steps:
-                break
-            vw = prep([{k: x for k, x in v.items() if torch.is_tensor(x) and k in ("img", "true_shape", "ray_map")}
-                       for v in views], dev)
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step)
-            if a.window and step >= a.tf_steps:
-                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        mixed = it_mix is not None and step % a.mix_every == a.mix_every - 1
+        views = next(it_mix if mixed else it_main)
+        vw = prep([{k: x for k, x in v.items() if torch.is_tensor(x) and k in ("img", "true_shape", "ray_map")}
+                   for v in views], dev)
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        if a.window and step >= a.tf_steps:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                tf = rollout(teacher, vw, False)
+            opt.zero_grad(set_to_none=True)
+            lv, parts = student_windowed(student, vw, tf, a, taps, a.window)
+            del tf
+            if lv is None:
+                note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
+                continue
+            loss = torch.tensor(lv)
+        else:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                if step < a.tf_steps:
+                    rec = []
+                    with torch.no_grad():
+                        rollout(teacher, vw, False, record=rec)
+                    loss, parts = 0.0, {k: 0.0 for k in ("tok", "ptok", "state", "rot", "trans", "pts")}
+                    for r in rec:
+                        l, p = teacher_forced_loss(student, teacher, r, a)
+                        loss = loss + l / len(rec)
+                        for k, x in p.items():
+                            parts[k] = parts.get(k, 0.0) + x.item() / len(rec)
+                    parts["tok"], parts["ptok"], parts["state"] = parts["tf_tok"], parts["tf_ptok"], parts["tf_state"]
+                else:
                     tf = rollout(teacher, vw, False)
-                opt.zero_grad(set_to_none=True)
-                lv, parts = student_windowed(student, vw, tf, a, taps, a.window)
-                del tf
-                if lv is None:
-                    note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
-                    continue
-                loss = torch.tensor(lv)
-            else:
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    if step < a.tf_steps:
-                        rec = []
-                        with torch.no_grad():
-                            rollout(teacher, vw, False, record=rec)
-                        loss, parts = 0.0, {k: 0.0 for k in ("tok", "ptok", "state", "rot", "trans", "pts")}
-                        for r in rec:
-                            l, p = teacher_forced_loss(student, teacher, r, a)
-                            loss = loss + l / len(rec)
-                            for k, x in p.items():
-                                parts[k] = parts.get(k, 0.0) + x.item() / len(rec)
-                        parts["tok"], parts["ptok"], parts["state"] = parts["tf_tok"], parts["tf_ptok"], parts["tf_state"]
-                    else:
-                        tf = rollout(teacher, vw, False)
-                        sf = rollout(student, vw, True)
-                        loss, parts = 0.0, {}
-                        for s_, t_ in zip(sf, tf):
-                            l, p = frame_loss(s_, t_, a, taps)
-                            loss = loss + l / len(sf)
-                            for k, x in p.items():
-                                parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
-                if not torch.isfinite(loss):
-                    note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
-                    continue
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step(); step += 1
-            run.append([loss.item()] + [parts[k] for k in ("tok", "ptok", "state", "rot", "trans", "pts")])
-            if step % 50 == 0:
-                m = torch.tensor(run).mean(0).tolist(); run = []
-                dt = time.time() - t0; t0 = time.time()
-                note(f"step {step} loss {m[0]:.4f} tok {m[1]:.4f} ptok {m[2]:.4f} state {m[3]:.4f} rot {m[4]:.5f} "
-                     f"trans {m[5]:.4f} pts {m[6]:.4f} lr {lr_at(step):.2e} gnorm {gn:.2f} {dt / 50:.2f} s/step "
-                     f"mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G")
-            if step % a.val_every == 0 or step == a.steps:
-                v = validate()
-                note(f"step {step} val {v}")
-                score = v["rot_mean"]
-                if best is None or score < best:
-                    best = score
-                    save(os.path.join(a.out_dir, "decoder.pth"), step, {"val": v})
-                torch.save({"model": student.state_dict(), "opt": opt.state_dict(), "step": step, "best": best}, last)
-        epoch += 1
+                    sf = rollout(student, vw, True)
+                    loss, parts = 0.0, {}
+                    for s_, t_ in zip(sf, tf):
+                        l, p = frame_loss(s_, t_, a, taps)
+                        loss = loss + l / len(sf)
+                        for k, x in p.items():
+                            parts[k] = parts.get(k, 0.0) + x.item() / len(sf)
+            if not torch.isfinite(loss):
+                note(f"step {step}: non-finite loss, skipped"); opt.zero_grad(set_to_none=True); step += 1
+                continue
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step(); step += 1
+        run.append([loss.item()] + [parts[k] for k in ("tok", "ptok", "state", "rot", "trans", "pts")])
+        if step % 50 == 0:
+            m = torch.tensor(run).mean(0).tolist(); run = []
+            dt = time.time() - t0; t0 = time.time()
+            note(f"step {step} loss {m[0]:.4f} tok {m[1]:.4f} ptok {m[2]:.4f} state {m[3]:.4f} rot {m[4]:.5f} "
+                 f"trans {m[5]:.4f} pts {m[6]:.4f} lr {lr_at(step):.2e} gnorm {gn:.2f} {dt / 50:.2f} s/step "
+                 f"mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G")
+        if step % a.val_every == 0 or step == a.steps:
+            v = validate()
+            note(f"step {step} val {v}")
+            score = v["rot_mean"]
+            if best is None or score < best:
+                best = score
+                save(os.path.join(a.out_dir, "decoder.pth"), step, {"val": v})
+            torch.save({"model": student.state_dict(), "opt": opt.state_dict(), "step": step, "best": best}, last)
     save(os.path.join(a.out_dir, "decoder_final.pth"), step, {"val": v})
     note(f"done {step} best rot_mean {best}")
 
