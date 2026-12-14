@@ -55,7 +55,7 @@ ENVS=(-e "DATASETS=scannet tum 7scenes")
 run "longwin_dist_$TAG" python eval_results/efficiency/rpe_dist.py $LABELS 2>&1 | grep -E '^--|pairs' >> "$S"
 ENVS=()
 echo "== ScanNet failing pairs by frame position" >> "$S"
-run "longwin_pos_$TAG" python eval_results/efficiency/pair_position.py CUT3R_looptree VARPASS_p8 DDEC_LONGFIX_K6 $LABEL 2>&1 \
+run "longwin_pos_$TAG" python eval_results/efficiency/pair_position.py CUT3R_looptree VARPASS_p8 DDEC_LONGFIX_K6 $( [ $TAG = K6 ] || echo DDEC_LONGFIX_U12 DDEC_LONGWIN_K6 ) $LABEL 2>&1 \
   | grep -E "^==|bucket|frames|of these" >> "$S"
 echo "== recon (mean acc / comp / nc)" >> "$S"
 for l in $LABELS; do for d in 7scenes NRGBD; do
